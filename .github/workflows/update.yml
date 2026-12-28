@@ -1,1 +1,57 @@
-noi-dung-update.txt
+name: Cap nhat so lieu
+
+on:
+  schedule:
+    - cron: "17 23 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: cap-nhat
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Lay so lieu
+        env:
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+        run: python fetch_data.py
+
+      - name: Luu so lieu
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data.json
+          git commit -m "Cap nhat so lieu $(date -u +%F)" || echo "Khong co thay doi"
+          git pull --rebase origin main
+          git push
+
+      - name: Gom trang web
+        run: mkdir -p _site && cp index.html data.json _site/
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+      - name: Bao loi neu nguon hong nhieu ngay
+        run: python fetch_data.py --check
