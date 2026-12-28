@@ -8,11 +8,14 @@ Nguyên tắc:
 """
 import csv, datetime as dt, io, json, os, re, sys, time
 import urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 FILE = os.environ.get("DATA_FILE", "data.json")
 FRED_KEY = os.environ.get("FRED_API_KEY", "").strip()
 NOW = dt.datetime.now(dt.timezone.utc)
 START_YEAR = 2010
+LIMITS = {"stop": float("inf")}  # hạn chót của nguồn đang lấy
+SOURCE_SECONDS = 75               # mỗi nguồn được tối đa chừng này giây
 MAX_CHANGES = 300
 ALERT_DAYS = 3  # nguồn lỗi quá số ngày này thì GitHub gửi email báo
 
@@ -73,21 +76,30 @@ def redact(text):
     return re.sub(r"api_key=[^&\s]+", "api_key=***", text)[:200]
 
 
-def get(url, tries=3):
+def get(url, tries=2):
+    """Tải một địa chỉ. Quá hạn chót của nguồn thì bỏ, để một nguồn treo không chặn cả lần chạy."""
     for i in range(tries):
+        left = LIMITS["stop"] - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Nguồn phản hồi quá chậm")
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": "Mozilla/5.0 (compatible; personal-macro-dashboard/1.0)",
                 "Accept": "*/*"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read().decode("utf-8-sig")
+            with urllib.request.urlopen(req, timeout=min(30, left)) as r:
+                parts = []
+                while chunk := r.read1(65536):
+                    parts.append(chunk)
+                    if time.monotonic() > LIMITS["stop"]:
+                        raise TimeoutError("Nguồn phản hồi quá chậm")
+                return b"".join(parts).decode("utf-8-sig")
         except urllib.error.HTTPError as e:
             if e.code in (400, 401, 403, 404) or i == tries - 1:
                 raise
         except Exception:
             if i == tries - 1:
                 raise
-        time.sleep(3 * (i + 1))
+        time.sleep(2)
 
 
 def num(v, dec=2):
@@ -139,26 +151,45 @@ def imf_first_forecast(code):
 
 
 def bis(flow, key):
-    out, last = {}, None
-    for c2, c3 in BIS.items():
-        k = key.format(c2)
-        urls = (f"https://stats.bis.org/api/v2/data/dataflow/BIS/{flow}/1.0/{k}"
-                f"?startPeriod={NOW.year - 8}-01&format=csv",
-                f"https://stats.bis.org/api/v1/data/{flow}/{k}"
-                f"?startPeriod={NOW.year - 8}-01&format=csv")
-        for u in urls:
+    start = f"{NOW.year - 8}-01"
+
+    def read(url):
+        out = {}
+        for r in csv.DictReader(io.StringIO(get(url, 1))):
+            c, v = BIS.get((r.get("REF_AREA") or "")[:2]), num(r.get("OBS_VALUE"), 3)
+            p = r.get("TIME_PERIOD") or ""
+            if c and v is not None and re.fullmatch(r"\d{4}-\d\d", p) and p >= start:
+                out.setdefault(c, {})[p] = v
+        return out
+
+    def url(version, k):
+        path = f"v2/data/dataflow/BIS/{flow}/1.0" if version == 2 else f"v1/data/{flow}"
+        return f"https://stats.bis.org/api/{path}/{k}?startPeriod={start}&format=csv"
+
+    # Cách nhanh: một yêu cầu cho tất cả các nước.
+    last = None
+    try:
+        out = read(url(1, key.format("+".join(BIS))))
+        if len(out) >= 5:
+            return out
+    except Exception as e:
+        last = e
+
+    # Cách dự phòng: hỏi từng nước, 8 nước cùng lúc.
+    def one(c2):
+        nonlocal last
+        for version in (2, 1):
             try:
-                d = {}
-                for r in csv.DictReader(io.StringIO(get(u, 2))):
-                    v, p = num(r.get("OBS_VALUE"), 3), r.get("TIME_PERIOD") or ""
-                    if v is not None and re.fullmatch(r"\d{4}-\d\d", p) and p >= f"{NOW.year - 8}-01":
-                        d[p] = v
-                if d:
-                    out[c3] = d
-                    break
+                if d := read(url(version, key.format(c2))):
+                    return d
             except Exception as e:  # nước không có trong BIS sẽ trả lỗi: bỏ qua
                 last = e
-        time.sleep(0.2)
+        return {}
+
+    out = {}
+    with ThreadPoolExecutor(8) as pool:
+        for d in pool.map(one, BIS):
+            out.update(d)
     if len(out) < 5:
         raise ValueError(f"BIS chỉ trả về {len(out)} nước. Lỗi cuối: {last}")
     return out
@@ -182,22 +213,24 @@ def usdvnd(old):
     days = [today - dt.timedelta(days=i) for i in range(0, 8)]
     if len(old) < 20:
         days += [today - dt.timedelta(days=7 * i) for i in range(2, 54)]
-    out, last = {}, None
-    for d in days:
-        s = d.isoformat()
-        if s in old:
-            continue
+    last = None
+
+    def one(s):
+        nonlocal last
         for u in (f"https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@{s}/v1/currencies/usd.json",
                   f"https://{s}.currency-api.pages.dev/v1/currencies/usd.json"):
             try:
                 j = json.loads(get(u, 1))
                 v = num(j["usd"]["vnd"], 0)
                 if v and 10000 < v < 100000:
-                    out[j["date"]] = v
-                    break
+                    return j["date"], v
             except Exception as e:
                 last = e
-    if not out and today.isoformat() not in old:
+
+    need = sorted({d.isoformat() for d in days} - set(old))
+    with ThreadPoolExecutor(8) as pool:
+        out = dict(r for r in pool.map(one, need) if r)
+    if not out and today.isoformat() in need:
         raise ValueError(f"Không lấy được tỷ giá mới. Lỗi cuối: {last}")
     return out
 
@@ -243,12 +276,14 @@ def update():
     changes, inds, mkts = [], {}, {}
 
     def attempt(label, fn, prev_status):
+        t0 = time.monotonic()
+        LIMITS["stop"] = t0 + SOURCE_SECONDS
         try:
             data = fn()
-            print(f"OK    {label}")
+            print(f"OK    {label} ({time.monotonic() - t0:.0f} giây)", flush=True)
             return data, stamp(prev_status)
         except Exception as e:
-            print(f"::warning::{label}: {redact(e)}")
+            print(f"::warning::{label}: {redact(e)}", flush=True)
             return None, stamp(prev_status, e)
 
     for m in INDICATORS:
